@@ -11,9 +11,10 @@ function authErrorMessage(error: unknown) {
     case "invalid_credentials":
       return "邮箱或密码不正确，请检查后重试。"
     case "email_not_confirmed":
-      return "请先打开验证邮件并确认邮箱。"
+      return "该账号尚未激活，请联系管理员。"
+    case "email_exists":
     case "user_already_exists":
-      return "该邮箱已经注册，请直接登录。"
+      return "该邮箱已注册，请输入原密码登录。"
     case "weak_password":
       return "密码强度不足，请使用至少 6 位字符。"
     case "over_email_send_rate_limit":
@@ -30,35 +31,38 @@ export default function AuthPage() {
   const [password, setPassword] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
-  const [success, setSuccess] = useState("")
 
   function changeMode(nextMode: AuthMode) {
     setMode(nextMode)
     setError("")
-    setSuccess("")
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError("")
-    setSuccess("")
     setSubmitting(true)
 
     try {
       if (mode === "login") {
         const { error: signInError } = await supabase.auth.signInWithPassword({
-          email,
+          email: email.trim(),
           password,
         })
         if (signInError) throw signInError
       } else {
         const { data, error: signUpError } = await supabase.auth.signUp({
-          email,
+          email: email.trim(),
           password,
         })
-        if (signUpError) throw signUpError
+        if (signUpError) {
+          if (signUpError.code === "user_already_exists" || signUpError.code === "email_exists") {
+            setMode("login")
+            setPassword("")
+          }
+          throw signUpError
+        }
         if (!data.session) {
-          setSuccess("注册成功！请打开验证邮件确认邮箱，然后返回登录。")
+          setError("未能自动登录，请用刚才的邮箱和密码尝试登录。")
           setMode("login")
         }
       }
@@ -91,7 +95,7 @@ export default function AuthPage() {
           <p className="mt-2 text-sm leading-6 text-slate-500">
             {mode === "login"
               ? "登录后继续专注今天的重要任务。"
-              : "使用邮箱和密码开始使用 FocusFlow。"}
+              : "无需验证邮箱，注册后自动登录。"}
           </p>
 
           <div
@@ -166,21 +170,15 @@ export default function AuthPage() {
                 {error}
               </p>
             )}
-            {success && (
-              <p
-                role="status"
-                className="rounded-xl border border-emerald-100 bg-emerald-50 px-3.5 py-3 text-sm text-emerald-700"
-              >
-                {success}
-              </p>
-            )}
 
             <button
               type="submit"
               disabled={submitting}
               className="w-full rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-md shadow-indigo-200 transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {submitting ? "请稍候…" : mode === "login" ? "登录" : "创建账号"}
+              {mode === "login"
+                ? submitting ? "正在登录…" : "登录"
+                : submitting ? "正在注册…" : "注册并登录"}
             </button>
           </form>
         </section>
