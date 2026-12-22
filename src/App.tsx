@@ -3,7 +3,7 @@ import type { Session, User } from "@supabase/supabase-js";
 import AuthPage from "./AuthPage";
 import { supabase } from "./lib/supabase";
 
-import { localTime, inDay, usePlan, PlanSummary, removePictures, uploadPictures, type Plan } from "./TaskPlan";
+import { localDate, inDay, usePlan, PlanSummary, removePictures, uploadPictures, type Plan } from "./TaskPlan";
 
 type Priority = "High" | "Medium" | "Low";
 type Category = "Work" | "Personal";
@@ -65,8 +65,8 @@ function taskFromRow(row: TaskRow): Task {
     priority: row.priority,
     category: row.category,
     status: row.status,
-    start: localTime(row.planned_start),
-    finish: localTime(row.planned_finish),
+    start: localDate(row.planned_start),
+    finish: localDate(row.planned_finish),
     images: row.image_paths ?? [],
     dueDate: row.due_date ?? undefined,
     createdAt: new Date(row.created_at).getTime(),
@@ -689,7 +689,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     const timer = window.setInterval(() => setNow(new Date()), 30000);
     return () => window.clearInterval(timer);
   }, []);
-  const today = localTime(now.toISOString()).slice(0, 10);
+  const today = localDate(now.toISOString());
   const todayTasks = tasks.filter(t => inDay(t, today));
   const totalCount = todayTasks.length;
   const completedCount = todayTasks.filter((t) => t.status === "done").length;
@@ -719,8 +719,11 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       const values = {
         title: task.title, description: task.description, priority: task.priority,
         category: task.category, status: task.status, due_date: task.dueDate ?? null,
-        planned_start: task.start ? new Date(task.start).toISOString() : null,
-        planned_finish: task.finish ? new Date(task.finish).toISOString() : null,
+        // Keep legacy timestamps untouched when editing only other task fields.
+        ...(original && original.start === task.start && original.finish === task.finish ? {} : {
+          planned_start: task.start ? new Date(task.start + "T00:00:00").toISOString() : null,
+          planned_finish: task.finish ? new Date(task.finish + "T00:00:00").toISOString() : null,
+        }),
         image_paths: [...task.images, ...uploaded],
       };
       const query = original

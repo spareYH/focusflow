@@ -4,22 +4,22 @@ import { supabase } from "./lib/supabase"
 export type Plan = { start?: string; finish?: string; images: string[] }
 const bucket = supabase.storage.from("task-images")
 
-export function localTime(value?: string | null) {
+export function localDate(value?: string | null) {
   if (!value) return ""
   const d = new Date(value)
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
     .toISOString()
-    .slice(0, 16)
+    .slice(0, 10)
 }
 
 export function inDay(task: Plan, day: string) {
-  const from = task.start?.slice(0, 10)
-  const to = task.finish?.slice(0, 10)
+  const from = task.start
+  const to = task.finish
   return (!from && !to) || ((from || to)! <= day && (to || from)! >= day)
 }
 
 export function PlanSummary({ plan }: { plan: Plan }) {
-  const stamp = (s: string) => s.replace("T", " ").replace(/-/g, "/")
+  const stamp = (s: string) => s.replace(/-/g, "/")
   const { start, finish, images } = plan
   if (!start && !finish && !images.length) return null
   return (
@@ -39,11 +39,9 @@ export function PlanSummary({ plan }: { plan: Plan }) {
             <path d="M12 6v6l4 2" />
           </svg>
           {start && finish
-            ? stamp(start) +
-              " – " +
-              (start.slice(0, 10) === finish.slice(0, 10)
-                ? finish.slice(11)
-                : stamp(finish))
+            ? start === finish
+              ? stamp(start)
+              : stamp(start) + " – " + stamp(finish)
             : start
               ? "预计开始 " + stamp(start)
               : "预计完成 " + stamp(finish!)}
@@ -217,19 +215,19 @@ export function usePlan(task?: Plan) {
     <div className="mt-4 space-y-4 text-xs font-medium text-slate-600">
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="min-w-0">
-          预计开始时间
+          预计开始日期
           <input
             className={input}
-            type="datetime-local"
+            type="date"
             value={start}
             onChange={(e) => setStart(e.target.value)}
           />
         </label>
         <label className="min-w-0">
-          预计完成时间
+          预计完成日期
           <input
             className={input}
-            type="datetime-local"
+            type="date"
             min={start || undefined}
             value={finish}
             onChange={(e) => setFinish(e.target.value)}
@@ -238,7 +236,7 @@ export function usePlan(task?: Plan) {
       </div>
       {invalid && (
         <p role="alert" className="text-red-600">
-          预计完成时间不能早于开始时间。
+          预计完成日期不能早于开始日期。
         </p>
       )}
       <div className="flex items-center justify-between">
