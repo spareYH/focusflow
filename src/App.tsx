@@ -3,11 +3,13 @@ import type { Session, User } from "@supabase/supabase-js";
 import AuthPage from "./AuthPage";
 import { supabase } from "./lib/supabase";
 
+import { localTime, inDay, usePlan, PlanSummary, removePictures, uploadPictures, type Plan } from "./TaskPlan";
+
 type Priority = "High" | "Medium" | "Low";
 type Category = "Work" | "Personal";
 type Status = "todo" | "inprogress" | "done";
 
-interface Task {
+interface Task extends Plan {
   id: string;
   title: string;
   description: string;
@@ -35,9 +37,13 @@ interface TaskRow {
   category: Category;
   status: Status;
   due_date: string | null;
+  planned_start: string | null;
+  planned_finish: string | null;
+  image_paths: string[];
   created_at: string;
 }
 
+const TASK_COLUMNS = "id,user_id,title,description,priority,category,status,due_date,planned_start,planned_finish,image_paths,created_at";
 const STORAGE_KEY = "focusflow_tasks";
 
 const priorityConfig: Record<Priority, { label: string; dot: string; badge: string; text: string }> = {
@@ -59,6 +65,9 @@ function taskFromRow(row: TaskRow): Task {
     priority: row.priority,
     category: row.category,
     status: row.status,
+    start: localTime(row.planned_start),
+    finish: localTime(row.planned_finish),
+    images: row.image_paths ?? [],
     dueDate: row.due_date ?? undefined,
     createdAt: new Date(row.created_at).getTime(),
   };
@@ -253,13 +262,14 @@ function TaskFormFields({
 // ── Create Task Modal ─────────────────────────────────────────────────
 function CreateTaskModal({ onClose, onCreate }: {
   onClose: () => void;
-  onCreate: (task: Omit<Task, "id" | "createdAt">) => Promise<boolean>;
+  onCreate: (task: Omit<Task, "id" | "createdAt"> & { files: Blob[] }) => Promise<boolean>;
 }) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<Priority>("Medium");
   const [category, setCategory] = useState<Category>("Work");
   const [status, setStatus] = useState<Status>("todo");
+  const plan = usePlan();
   const [titleError, setTitleError] = useState(false);
   const [visible, setVisible] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -267,16 +277,18 @@ function CreateTaskModal({ onClose, onCreate }: {
   useEffect(() => { requestAnimationFrame(() => setVisible(true)); }, []);
 
   function close() {
+    if (submitting) return;
     setVisible(false);
     setTimeout(onClose, 180);
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (plan.blocked) return;
     if (!title.trim()) { setTitleError(true); return; }
     if (submitting) return;
     setSubmitting(true);
-    const saved = await onCreate({ title: title.trim(), description: description.trim(), priority, category, status });
+    const saved = await onCreate({ title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft });
     setSubmitting(false);
     if (saved) close();
   }
@@ -292,7 +304,7 @@ function CreateTaskModal({ onClose, onCreate }: {
       onClick={(e) => e.target === e.currentTarget && close()}
     >
       <div
-        className="bg-white rounded-2xl w-full max-w-[480px] mx-4 overflow-hidden"
+        className="bg-white rounded-2xl w-full max-w-[560px] mx-4 max-h-[92dvh] overflow-y-auto"
         style={{
           boxShadow: "0 24px 60px rgba(99,102,241,0.12), 0 4px 16px rgba(0,0,0,0.08)",
           transform: visible ? "translateY(0) scale(1)" : "translateY(12px) scale(0.97)",
@@ -310,7 +322,8 @@ function CreateTaskModal({ onClose, onCreate }: {
           </button>
         </div>
         <form onSubmit={handleSubmit} className="px-6 py-5">
-          <TaskFormFields
+          <fieldset disabled={submitting} className="min-w-0">
+            <TaskFormFields
             title={title} setTitle={(v) => { setTitle(v); if (v.trim()) setTitleError(false); }}
             description={description} setDescription={setDescription}
             priority={priority} setPriority={setPriority}
@@ -318,9 +331,11 @@ function CreateTaskModal({ onClose, onCreate }: {
             status={status} setStatus={setStatus}
             titleError={titleError}
           />
+            {plan.fields}
+            </fieldset>
           <div className="flex gap-2 mt-5">
             <button type="button" onClick={close} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
-            <button type="submit" disabled={submitting} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 active:scale-[0.98] transition-all shadow-sm shadow-indigo-200 disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在创建…" : "创建任务"}</button>
+            <button type="submit" disabled={submitting || plan.blocked} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 active:scale-[0.98] transition-all shadow-sm shadow-indigo-200 disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在创建…" : "创建任务"}</button>
           </div>
         </form>
       </div>
@@ -332,7 +347,7 @@ function CreateTaskModal({ onClose, onCreate }: {
 function EditTaskModal({ task, onClose, onSave, onDelete }: {
   task: Task;
   onClose: () => void;
-  onSave: (updated: Task) => Promise<boolean>;
+  onSave: (updated: Task & { files: Blob[] }) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
 }) {
   const [title, setTitle] = useState(task.title);
@@ -340,6 +355,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
   const [priority, setPriority] = useState<Priority>(task.priority);
   const [category, setCategory] = useState<Category>(task.category);
   const [status, setStatus] = useState<Status>(task.status);
+  const plan = usePlan(task);
   const [titleError, setTitleError] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -348,16 +364,18 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
   useEffect(() => { requestAnimationFrame(() => setVisible(true)); }, []);
 
   function close() {
+    if (submitting) return;
     setVisible(false);
     setTimeout(onClose, 180);
   }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (plan.blocked) return;
     if (!title.trim()) { setTitleError(true); return; }
     if (submitting) return;
     setSubmitting(true);
-    const saved = await onSave({ ...task, title: title.trim(), description: description.trim(), priority, category, status });
+    const saved = await onSave({ ...task, title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft });
     setSubmitting(false);
     if (saved) close();
   }
@@ -381,7 +399,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
       onClick={(e) => e.target === e.currentTarget && close()}
     >
       <div
-        className="bg-white rounded-2xl w-full max-w-[480px] mx-4 overflow-hidden"
+        className="bg-white rounded-2xl w-full max-w-[560px] mx-4 max-h-[92dvh] overflow-y-auto"
         style={{
           boxShadow: "0 24px 60px rgba(99,102,241,0.12), 0 4px 16px rgba(0,0,0,0.08)",
           transform: visible ? "translateY(0) scale(1)" : "translateY(12px) scale(0.97)",
@@ -407,7 +425,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
               <span className="text-red-500"><IconTrash /></span>
             </div>
             <p className="text-[14px] font-semibold text-slate-700 mb-1">确认删除任务？</p>
-            <p className="text-[12px] text-slate-400 mb-5">「{task.title}」将被永久删除，无法恢复。</p>
+            <p className="text-[12px] text-slate-400 mb-5">「{task.title}」{task.images.length ? "及附带的图片" : ""}将被永久删除，无法恢复。</p>
             <div className="flex gap-2">
               <button onClick={() => setConfirmDelete(false)} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
               <button onClick={handleDelete} disabled={submitting} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-red-500 rounded-xl hover:bg-red-600 active:scale-[0.98] transition-all disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在删除…" : "确认删除"}</button>
@@ -415,6 +433,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
           </div>
         ) : (
           <form onSubmit={handleSave} className="px-6 py-5">
+            <fieldset disabled={submitting} className="min-w-0">
             <TaskFormFields
               title={title} setTitle={(v) => { setTitle(v); if (v.trim()) setTitleError(false); }}
               description={description} setDescription={setDescription}
@@ -423,17 +442,19 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
               status={status} setStatus={setStatus}
               titleError={titleError}
             />
+            {plan.fields}
+            </fieldset>
             <div className="flex items-center gap-2 mt-5">
               <button
                 type="button"
-                onClick={() => setConfirmDelete(true)}
+                disabled={submitting} onClick={() => setConfirmDelete(true)}
                 className="w-9 h-9 flex items-center justify-center rounded-xl text-red-400 hover:text-red-600 hover:bg-red-50 border border-slate-200 hover:border-red-200 transition-all flex-shrink-0"
                 title="删除任务"
               >
                 <IconTrash />
               </button>
               <button type="button" onClick={close} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
-              <button type="submit" disabled={submitting} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 active:scale-[0.98] transition-all shadow-sm shadow-indigo-200 disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在保存…" : "保存更改"}</button>
+              <button type="submit" disabled={submitting || plan.blocked} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 active:scale-[0.98] transition-all shadow-sm shadow-indigo-200 disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在保存…" : "保存更改"}</button>
             </div>
           </form>
         )}
@@ -506,6 +527,7 @@ function TaskCard({ task, onStatusChange, onEdit, disabled }: {
         </p>
       )}
 
+      <PlanSummary plan={task} />
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${p.badge} ${p.text}`}>
           <span className={`w-1.5 h-1.5 rounded-full ${p.dot}`} />
@@ -631,7 +653,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
 
     const { data, error } = await supabase
       .from("tasks")
-      .select("id,user_id,title,description,priority,category,status,due_date,created_at")
+      .select(TASK_COLUMNS)
       .eq("user_id", user.id)
       .order("created_at", { ascending: false });
 
@@ -651,7 +673,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       setLoadError(null);
       const { data, error } = await supabase
         .from("tasks")
-        .select("id,user_id,title,description,priority,category,status,due_date,created_at")
+        .select(TASK_COLUMNS)
         .eq("user_id", user.id)
         .order("created_at", { ascending: false });
       if (!active) return;
@@ -662,10 +684,16 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     return () => { active = false; };
   }, [user.id]);
 
-  // Derived stats (always from full task list)
-  const totalCount = tasks.length;
-  const completedCount = tasks.filter((t) => t.status === "done").length;
-  const inProgressCount = tasks.filter((t) => t.status === "inprogress").length;
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const today = localTime(now.toISOString()).slice(0, 10);
+  const todayTasks = tasks.filter(t => inDay(t, today));
+  const totalCount = todayTasks.length;
+  const completedCount = todayTasks.filter((t) => t.status === "done").length;
+  const inProgressCount = todayTasks.filter((t) => t.status === "inprogress").length;
   const progress = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
   // Sidebar filtering
@@ -673,7 +701,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     switch (activeNav) {
       case "Work": return tasks.filter((t) => t.category === "Work");
       case "Personal": return tasks.filter((t) => t.category === "Personal");
-      case "Today": return tasks; // treat all as "today" for demo
+      case "Today": return todayTasks;
       default: return tasks;
     }
   })();
@@ -682,55 +710,45 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
   const inProgressTasks = filteredTasks.filter((t) => t.status === "inprogress");
   const doneTasks = filteredTasks.filter((t) => t.status === "done");
 
-  async function handleCreate(task: Omit<Task, "id" | "createdAt">) {
+  async function persistTask(task: Omit<Task, "id" | "createdAt"> & {files: Blob[]}, original?: Task) {
     if (mutating) return false;
     setMutating(true);
-    const { data, error } = await supabase.from("tasks").insert({
-      user_id: user.id,
-      title: task.title,
-      description: task.description,
-      priority: task.priority,
-      category: task.category,
-      status: task.status,
-      due_date: task.dueDate ?? null,
-    }).select("id,user_id,title,description,priority,category,status,due_date,created_at").single();
-    setMutating(false);
-    if (error) {
-      addToast("创建失败，请重试", "error");
+    const id = original?.id ?? crypto.randomUUID();
+    try {
+      const uploaded = await uploadPictures(user.id, id, task.files);
+      const values = {
+        title: task.title, description: task.description, priority: task.priority,
+        category: task.category, status: task.status, due_date: task.dueDate ?? null,
+        planned_start: task.start ? new Date(task.start).toISOString() : null,
+        planned_finish: task.finish ? new Date(task.finish).toISOString() : null,
+        image_paths: [...task.images, ...uploaded],
+      };
+      const query = original
+        ? supabase.from("tasks").update(values).eq("id", id).eq("user_id", user.id)
+        : supabase.from("tasks").insert({...values, id, user_id: user.id});
+      const {data, error, status} = await query.select(TASK_COLUMNS).single();
+      if (error) {
+        if (status >= 400 && status < 500) await removePictures(uploaded);
+        addToast("保存失败，请检查网络后重试", "error");
+        return false;
+      }
+      const saved = taskFromRow(data as TaskRow);
+      setTasks(prev => original ? prev.map(t => t.id === id ? saved : t) : [saved,...prev]);
+      const removed = original?.images.filter(path => !saved.images.includes(path)) ?? [];
+      if (!await removePictures(removed)) addToast("任务已保存，旧图片未能清理", "error");
+      else if (activeNav === "Today" && !inDay(saved,today)) addToast("已保存，可在「全部任务」中查看", "success");
+      else addToast(original ? "任务已更新" : "任务已创建", "success");
+      return true;
+    } catch {
+      addToast("图片上传或任务保存失败，请检查网络后重试", "error");
       return false;
-    }
-    setTasks((prev) => [taskFromRow(data as TaskRow), ...prev]);
-    addToast("任务已创建", "success");
-    return true;
-  }
-
-  async function handleSave(updated: Task) {
-    if (mutating) return false;
-    setMutating(true);
-    const { data, error } = await supabase.from("tasks").update({
-      title: updated.title,
-      description: updated.description,
-      priority: updated.priority,
-      category: updated.category,
-      status: updated.status,
-      due_date: updated.dueDate ?? null,
-    }).eq("id", updated.id).eq("user_id", user.id)
-      .select("id,user_id,title,description,priority,category,status,due_date,created_at").single();
-    setMutating(false);
-    if (error) {
-      addToast("保存失败，原任务未更改", "error");
-      return false;
-    }
-    const saved = taskFromRow(data as TaskRow);
-    setTasks((prev) => prev.map((t) => (t.id === saved.id ? saved : t)));
-    addToast("任务已更新", "update");
-    return true;
+    } finally { setMutating(false); }
   }
 
   async function handleDelete(id: string) {
     if (mutating) return false;
     setMutating(true);
-    const { error } = await supabase.from("tasks").delete().eq("id", id).eq("user_id", user.id).select("id").single();
+    const { data, error } = await supabase.from("tasks").delete().eq("id", id).eq("user_id", user.id).select("id,image_paths").single();
     setMutating(false);
     if (error) {
       addToast("删除失败，任务仍然保留", "error");
@@ -738,7 +756,8 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     }
     setTasks((prev) => prev.filter((t) => t.id !== id));
     setEditingTask(null);
-    addToast("任务已删除", "delete");
+    if (await removePictures(data.image_paths)) addToast("任务已删除", "delete");
+    else addToast("任务已删除，图片清理失败", "error");
     return true;
   }
 
@@ -748,7 +767,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     setMutating(true);
     const { data, error } = await supabase.from("tasks").update({ status })
       .eq("id", id).eq("user_id", user.id)
-      .select("id,user_id,title,description,priority,category,status,due_date,created_at").single();
+      .select(TASK_COLUMNS).single();
     setMutating(false);
     if (error) {
       addToast("状态更新失败，任务未移动", "error");
@@ -787,7 +806,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
           <p className="text-[10px] font-semibold text-slate-400 tracking-widest uppercase px-2.5 mb-2">视图</p>
           {navItems.map(({ label, display, icon }) => {
             const isActive = activeNav === label;
-            const count = label === "Today" ? tasks.filter((t) => t.status !== "done").length
+            const count = label === "Today" ? todayTasks.filter((t) => t.status !== "done").length
               : label === "Work" ? tasks.filter((t) => t.category === "Work" && t.status !== "done").length
               : label === "Personal" ? tasks.filter((t) => t.category === "Personal" && t.status !== "done").length
               : tasks.filter((t) => t.status !== "done").length;
@@ -838,11 +857,11 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       <main className="flex-1 flex flex-col overflow-hidden min-w-0">
         <header className="flex items-center justify-between px-8 py-4 flex-shrink-0">
           <div>
-            <h1 className="text-[22px] font-bold text-slate-800 tracking-tight leading-none">下午好 👋</h1>
+            <h1 className="text-[22px] font-bold text-slate-800 tracking-tight leading-none">{now.getHours() < 12 ? "上午好" : now.getHours() < 18 ? "下午好" : "晚上好"} 👋</h1>
             <p className="text-[13px] text-slate-400 mt-1 font-medium">专注当下，把今天过得充实。</p>
           </div>
           <div className="flex items-center gap-3">
-            <span className="text-[13px] font-medium text-slate-400">2026年8月31日</span>
+            <span className="text-[13px] font-medium text-slate-400">{now.toLocaleDateString("zh-CN", {dateStyle:"long"})}</span>
             <div className="w-px h-4 bg-slate-200" />
             <button className="relative w-8 h-8 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 hover:bg-white transition-all border border-transparent hover:border-slate-200">
               <IconBell />
@@ -914,8 +933,8 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       </main>
 
       {/* Modals */}
-      {showCreate && <CreateTaskModal onClose={() => setShowCreate(false)} onCreate={handleCreate} />}
-      {editingTask && <EditTaskModal task={editingTask} onClose={() => setEditingTask(null)} onSave={handleSave} onDelete={handleDelete} />}
+      {showCreate && <CreateTaskModal onClose={() => setShowCreate(false)} onCreate={task => persistTask(task)} />}
+      {editingTask && <EditTaskModal task={editingTask} onClose={() => setEditingTask(null)} onSave={task => persistTask(task, editingTask)} onDelete={handleDelete} />}
 
       {/* Toasts */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
