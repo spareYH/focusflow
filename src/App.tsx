@@ -3,11 +3,12 @@ import type { Session, User } from "@supabase/supabase-js";
 import AuthPage from "./AuthPage";
 import { supabase } from "./lib/supabase";
 
-import { localDate, inDay, usePlan, PlanSummary, removePictures, uploadPictures, type Plan } from "./TaskPlan";
+import { usePlan, PlanSummary, removePictures, uploadPictures, Picture, type Plan } from "./TaskPlan";
 
 type Priority = "High" | "Medium" | "Low";
 type Category = "Work" | "Personal";
-type Status = "todo" | "inprogress" | "done";
+import { deadline, inToday, statuses, statusLabels, workDate, type Status } from "./taskLifecycle";
+import { TaskCalendar } from "./TaskCalendar";
 
 interface Task extends Plan {
   id: string;
@@ -17,10 +18,16 @@ interface Task extends Plan {
   category: Category;
   status: Status;
   dueDate?: string;
+  followUp?: string;
+  waitingFor?: string;
+  followUpNote?: string;
+  completed?: string;
+  archived?: string;
+  deleted?: string;
   createdAt: number;
 }
 
-type NavItem = "Today" | "All Tasks" | "Work" | "Personal";
+type NavItem = "Today" | "All Tasks" | "Work" | "Personal" | "Calendar" | "Unscheduled" | "Overdue" | "Waiting" | "High" | "Archive" | "Trash";
 
 interface Toast {
   id: string;
@@ -37,13 +44,19 @@ interface TaskRow {
   category: Category;
   status: Status;
   due_date: string | null;
+  follow_up_on: string | null;
+  waiting_for: string | null;
+  follow_up_note: string | null;
+  completed_at: string | null;
+  archived_at: string | null;
+  deleted_at: string | null;
   planned_start: string | null;
   planned_finish: string | null;
   image_paths: string[];
   created_at: string;
 }
 
-const TASK_COLUMNS = "id,user_id,title,description,priority,category,status,due_date,planned_start,planned_finish,image_paths,created_at";
+const TASK_COLUMNS = "id,user_id,title,description,priority,category,status,due_date,planned_start,planned_finish,image_paths,created_at,follow_up_on,waiting_for,follow_up_note,completed_at,archived_at,deleted_at";
 const STORAGE_KEY = "focusflow_tasks";
 
 const priorityConfig: Record<Priority, { label: string; dot: string; badge: string; text: string }> = {
@@ -52,7 +65,6 @@ const priorityConfig: Record<Priority, { label: string; dot: string; badge: stri
   Low: { label: "低", dot: "bg-emerald-400", badge: "bg-emerald-50 border-emerald-100", text: "text-emerald-600" },
 };
 
-const statusLabels: Record<Status, string> = { todo: "待处理", inprogress: "进行中", done: "已完成" };
 const catLabels: Record<Category, string> = { Work: "工作", Personal: "个人" };
 
 function genId() { return Math.random().toString(36).slice(2, 9); }
@@ -65,9 +77,15 @@ function taskFromRow(row: TaskRow): Task {
     priority: row.priority,
     category: row.category,
     status: row.status,
-    start: localDate(row.planned_start),
-    finish: localDate(row.planned_finish),
+    start: workDate(row.planned_start),
+    finish: workDate(row.planned_finish),
     images: row.image_paths ?? [],
+    followUp: row.follow_up_on ?? undefined,
+    waitingFor: row.waiting_for ?? undefined,
+    followUpNote: row.follow_up_note ?? undefined,
+    completed: workDate(row.completed_at),
+    archived: row.archived_at ?? undefined,
+    deleted: row.deleted_at ?? undefined,
     dueDate: row.due_date ?? undefined,
     createdAt: new Date(row.created_at).getTime(),
   };
@@ -239,7 +257,7 @@ function TaskFormFields({
       <div>
         <label className="block text-xs font-medium text-slate-500 mb-1.5 tracking-wide uppercase">状态</label>
         <div className="flex gap-1.5">
-          {(["todo", "inprogress", "done"] as Status[]).map((s) => (
+          {statuses.map((s) => (
             <button
               key={s}
               type="button"
@@ -259,9 +277,24 @@ function TaskFormFields({
   );
 }
 
+function useFollowUp(task: Task | undefined, status: Status) {
+  const [followUp, setFollowUp] = useState(task?.followUp ?? "");
+  const [waitingFor, setWaitingFor] = useState(task?.waitingFor ?? "");
+  const [followUpNote, setFollowUpNote] = useState(task?.followUpNote ?? "");
+  const input = "mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 p-2";
+  return { values: { followUp, waitingFor, followUpNote }, fields: status === "waiting" && (
+    <div className="mt-4 grid gap-3 text-xs text-slate-600 sm:grid-cols-2">
+      <label>下次跟进日期<input className={input} type="date" value={followUp} onChange={e => setFollowUp(e.target.value)} /></label>
+      <label>等待对象<input className={input} value={waitingFor} onChange={e => setWaitingFor(e.target.value)} /></label>
+      <label className="sm:col-span-2">跟进备注<textarea className={input} value={followUpNote} onChange={e => setFollowUpNote(e.target.value)} /></label>
+    </div>
+  ) };
+}
+
 // ── Create Task Modal ─────────────────────────────────────────────────
-function CreateTaskModal({ onClose, onCreate }: {
+function CreateTaskModal({ onClose, onCreate, day }: {
   onClose: () => void;
+  day: string;
   onCreate: (task: Omit<Task, "id" | "createdAt"> & { files: Blob[] }) => Promise<boolean>;
 }) {
   const [title, setTitle] = useState("");
@@ -269,7 +302,8 @@ function CreateTaskModal({ onClose, onCreate }: {
   const [priority, setPriority] = useState<Priority>("Medium");
   const [category, setCategory] = useState<Category>("Work");
   const [status, setStatus] = useState<Status>("todo");
-  const plan = usePlan();
+  const plan = usePlan({ start: day, images: [] });
+  const followUp = useFollowUp(undefined, status);
   const [titleError, setTitleError] = useState(false);
   const [visible, setVisible] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -288,7 +322,7 @@ function CreateTaskModal({ onClose, onCreate }: {
     if (!title.trim()) { setTitleError(true); return; }
     if (submitting) return;
     setSubmitting(true);
-    const saved = await onCreate({ title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft });
+    const saved = await onCreate({ title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft, ...followUp.values });
     setSubmitting(false);
     if (saved) close();
   }
@@ -332,6 +366,7 @@ function CreateTaskModal({ onClose, onCreate }: {
             titleError={titleError}
           />
             {plan.fields}
+            {followUp.fields}
             </fieldset>
           <div className="flex gap-2 mt-5">
             <button type="button" onClick={close} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
@@ -344,10 +379,11 @@ function CreateTaskModal({ onClose, onCreate }: {
 }
 
 // ── Edit Task Modal ───────────────────────────────────────────────────
-function EditTaskModal({ task, onClose, onSave, onDelete }: {
+function EditTaskModal({ task, onClose, onSave, onDelete, onArchive }: {
   task: Task;
   onClose: () => void;
   onSave: (updated: Task & { files: Blob[] }) => Promise<boolean>;
+  onArchive: (id: string) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
 }) {
   const [title, setTitle] = useState(task.title);
@@ -356,6 +392,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
   const [category, setCategory] = useState<Category>(task.category);
   const [status, setStatus] = useState<Status>(task.status);
   const plan = usePlan(task);
+  const followUp = useFollowUp(task, status);
   const [titleError, setTitleError] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -375,7 +412,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
     if (!title.trim()) { setTitleError(true); return; }
     if (submitting) return;
     setSubmitting(true);
-    const saved = await onSave({ ...task, title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft });
+    const saved = await onSave({ ...task, title: title.trim(), description: description.trim(), priority, category, status, ...plan.draft, ...followUp.values });
     setSubmitting(false);
     if (saved) close();
   }
@@ -425,7 +462,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
               <span className="text-red-500"><IconTrash /></span>
             </div>
             <p className="text-[14px] font-semibold text-slate-700 mb-1">确认删除任务？</p>
-            <p className="text-[12px] text-slate-400 mb-5">「{task.title}」{task.images.length ? "及附带的图片" : ""}将被永久删除，无法恢复。</p>
+            <p className="text-[12px] text-slate-400 mb-5">「{task.title}」{task.images.length ? "及附带的图片" : ""}将移入回收站，可以恢复。</p>
             <div className="flex gap-2">
               <button onClick={() => setConfirmDelete(false)} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
               <button onClick={handleDelete} disabled={submitting} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-red-500 rounded-xl hover:bg-red-600 active:scale-[0.98] transition-all disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在删除…" : "确认删除"}</button>
@@ -443,6 +480,7 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
               titleError={titleError}
             />
             {plan.fields}
+            {followUp.fields}
             </fieldset>
             <div className="flex items-center gap-2 mt-5">
               <button
@@ -453,6 +491,11 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
               >
                 <IconTrash />
               </button>
+              {task.status === "done" && <button type="button" disabled={submitting} onClick={async () => {
+                setSubmitting(true);
+                if (await onArchive(task.id)) close();
+                setSubmitting(false);
+              }} className="rounded-xl border border-indigo-100 px-3 py-2 text-xs text-indigo-600">归档</button>}
               <button type="button" onClick={close} className="flex-1 py-2.5 text-[13px] font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-xl hover:bg-slate-100 transition-colors">取消</button>
               <button type="submit" disabled={submitting || plan.blocked} className="flex-1 py-2.5 text-[13px] font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 active:scale-[0.98] transition-all shadow-sm shadow-indigo-200 disabled:cursor-not-allowed disabled:opacity-60">{submitting ? "正在保存…" : "保存更改"}</button>
             </div>
@@ -464,10 +507,11 @@ function EditTaskModal({ task, onClose, onSave, onDelete }: {
 }
 
 // ── Task Card ─────────────────────────────────────────────────────────
-function TaskCard({ task, onStatusChange, onEdit, disabled }: {
+function TaskCard({ task, onStatusChange, onEdit, disabled, today }: {
   task: Task;
   onStatusChange: (id: string, status: Status) => void;
   onEdit: (task: Task) => void;
+  today: string;
   disabled: boolean;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -505,7 +549,7 @@ function TaskCard({ task, onStatusChange, onEdit, disabled }: {
             <>
               <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
               <div className="absolute right-0 top-7 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 min-w-[160px]" style={{ boxShadow: "0 8px 24px rgba(0,0,0,0.1)" }}>
-                {(["todo", "inprogress", "done"] as Status[]).map((s) => (
+                {statuses.map((s) => (
                   <button
                     key={s}
                     onClick={() => { onStatusChange(task.id, s); setMenuOpen(false); }}
@@ -528,6 +572,8 @@ function TaskCard({ task, onStatusChange, onEdit, disabled }: {
       )}
 
       <PlanSummary plan={task} />
+      {!isDone && deadline(task) && deadline(task)! <= today && <span className="mb-2 mr-2 inline-block rounded bg-red-50 px-1.5 py-0.5 text-xs text-red-700">{deadline(task) === today ? "今日截止" : "已逾期"}</span>}
+      {task.status === "waiting" && task.followUp && <span className="mb-2 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-xs text-amber-700">{task.followUp <= today ? "需要跟进" : "跟进"} · {task.followUp}</span>}
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${p.badge} ${p.text}`}>
           <span className={`w-1.5 h-1.5 rounded-full ${p.dot}`} />
@@ -552,23 +598,25 @@ function TaskCard({ task, onStatusChange, onEdit, disabled }: {
 }
 
 // ── Kanban Column ─────────────────────────────────────────────────────
-function KanbanColumn({ status, tasks, onStatusChange, onEdit, disabled }: {
+function KanbanColumn({ status, tasks, onStatusChange, onEdit, disabled, today, onArchiveAll }: {
+  onArchiveAll: () => void;
   status: Status;
   tasks: Task[];
   onStatusChange: (id: string, status: Status) => void;
   onEdit: (task: Task) => void;
+  today: string;
   disabled: boolean;
 }) {
   const [isDragOver, setIsDragOver] = useState(false);
-  const titles: Record<Status, string> = { todo: "待处理", inprogress: "进行中", done: "已完成" };
-  const accents: Record<Status, string> = { todo: "bg-slate-400", inprogress: "bg-indigo-500", done: "bg-emerald-500" };
-  const bgs: Record<Status, string> = { todo: "bg-slate-50", inprogress: "bg-indigo-50/50", done: "bg-emerald-50/40" };
+  const accents: Record<Status, string> = { todo: "bg-slate-400", inprogress: "bg-indigo-500", waiting: "bg-amber-500", done: "bg-emerald-500" };
+  const bgs: Record<Status, string> = { todo: "bg-slate-50", inprogress: "bg-indigo-50/50", waiting: "bg-amber-50/50", done: "bg-emerald-50/40" };
 
   return (
     <div className="flex flex-col min-w-0">
       <div className="flex items-center gap-2.5 mb-3 px-0.5">
         <span className={`w-2 h-2 rounded-full ${accents[status]}`} />
-        <span className="text-[12px] font-semibold text-slate-500 tracking-widest uppercase">{titles[status]}</span>
+        <span className="text-[12px] font-semibold text-slate-500 tracking-widest uppercase">{statusLabels[status]}</span>
+        {status === "done" && tasks.length > 0 && <button disabled={disabled} onClick={onArchiveAll} className="rounded px-2 py-1 text-xs text-indigo-600 hover:bg-indigo-50">全部归档</button>}
         <span className="ml-auto text-[11px] font-semibold text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-md">{tasks.length}</span>
       </div>
       <div
@@ -594,7 +642,7 @@ function KanbanColumn({ status, tasks, onStatusChange, onEdit, disabled }: {
       >
         <div className="space-y-2">
           {tasks.map((task) => (
-            <TaskCard key={task.id} task={task} onStatusChange={onStatusChange} onEdit={onEdit} disabled={disabled} />
+            <TaskCard today={today} key={task.id} task={task} onStatusChange={onStatusChange} onEdit={onEdit} disabled={disabled} />
           ))}
           {tasks.length === 0 && (
             <div className="flex flex-col items-center justify-center py-10 text-center">
@@ -633,7 +681,10 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mutating, setMutating] = useState(false);
   const [activeNav, setActiveNav] = useState<NavItem>("Today");
-  const [showCreate, setShowCreate] = useState(false);
+  const [createDay, setCreateDay] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState<string | null>(null);
+  const [archiveMonth, setArchiveMonth] = useState("");
+  const [archiveSearch, setArchiveSearch] = useState("");
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -645,11 +696,11 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
 
   function dismissToast(id: string) { setToasts((prev) => prev.filter((t) => t.id !== id)); }
 
-  const loadCloudTasks = useCallback(async () => {
-    setTasks([]);
-    setEditingTask(null);
-    setLoadError(null);
-    setLoadingTasks(true);
+  const loadCloudTasks = useCallback(async (background = false) => {
+    if (!background) {
+      setLoadError(null);
+      setLoadingTasks(true);
+    }
 
     const { data, error } = await supabase
       .from("tasks")
@@ -658,57 +709,55 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       .order("created_at", { ascending: false });
 
     if (error) {
-      setLoadError("任务加载失败，请检查网络后重试。");
+      if (!background) setLoadError("任务加载失败，请检查网络后重试。");
     } else {
       setTasks((data as TaskRow[]).map(taskFromRow));
     }
-    setLoadingTasks(false);
+    if (!background) setLoadingTasks(false);
   }, [user.id]);
 
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      setTasks([]);
-      setLoadingTasks(true);
-      setLoadError(null);
-      const { data, error } = await supabase
-        .from("tasks")
-        .select(TASK_COLUMNS)
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: false });
-      if (!active) return;
-      if (error) setLoadError("任务加载失败，请检查网络后重试。");
-      else setTasks((data as TaskRow[]).map(taskFromRow));
-      setLoadingTasks(false);
-    })();
-    return () => { active = false; };
-  }, [user.id]);
-
+  useEffect(() => { void loadCloudTasks(); }, [loadCloudTasks]);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 30000);
-    return () => window.clearInterval(timer);
+    const refreshClock = () => setNow(new Date());
+    const timer = window.setInterval(refreshClock, 30000);
+    window.addEventListener("focus", refreshClock);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshClock);
+    };
   }, []);
-  const today = localDate(now.toISOString());
-  const todayTasks = tasks.filter(t => inDay(t, today));
+  const today = workDate(now.toISOString());
+  useEffect(() => {
+    if (mutating || loadingTasks || editingTask || createDay !== null || !tasks.some(task => task.status === "todo" && task.start && task.start <= today && !task.deleted && !task.archived)) return;
+    const timer = window.setTimeout(() => { void loadCloudTasks(true); }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [tasks, today, mutating, loadingTasks, editingTask, createDay, loadCloudTasks]);
+
+  const activeTasks = tasks.filter(t => !t.deleted && !t.archived);
+  const todayTasks = activeTasks.filter(t => inToday(t, today));
+  const overdueTasks = activeTasks.filter(t => t.status !== "done" && (deadline(t) ?? today) < today);
+  const archivedTasks = tasks.filter(t => t.archived && !t.deleted);
+  const trashedTasks = tasks.filter(t => t.deleted);
+  const views: Record<NavItem, Task[]> = {
+    Today: todayTasks,
+    Calendar: activeTasks,
+    "All Tasks": activeTasks,
+    Unscheduled: activeTasks.filter(t => t.status === "todo" && !t.start),
+    Overdue: overdueTasks,
+    Waiting: activeTasks.filter(t => t.status === "waiting"),
+    High: activeTasks.filter(t => t.priority === "High" && t.status !== "done"),
+    Work: activeTasks.filter(t => t.category === "Work"),
+    Personal: activeTasks.filter(t => t.category === "Personal"),
+    Archive: archivedTasks,
+    Trash: trashedTasks,
+  };
   const totalCount = todayTasks.length;
-  const completedCount = todayTasks.filter((t) => t.status === "done").length;
-  const inProgressCount = todayTasks.filter((t) => t.status === "inprogress").length;
-  const progress = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
-
-  // Sidebar filtering
-  const filteredTasks: Task[] = (() => {
-    switch (activeNav) {
-      case "Work": return tasks.filter((t) => t.category === "Work");
-      case "Personal": return tasks.filter((t) => t.category === "Personal");
-      case "Today": return todayTasks;
-      default: return tasks;
-    }
-  })();
-
-  const todoTasks = filteredTasks.filter((t) => t.status === "todo");
-  const inProgressTasks = filteredTasks.filter((t) => t.status === "inprogress");
-  const doneTasks = filteredTasks.filter((t) => t.status === "done");
+  const completedCount = todayTasks.filter(t => t.status === "done").length;
+  const inProgressCount = todayTasks.filter(t => t.status === "inprogress").length;
+  const progress = totalCount ? Math.round(completedCount / totalCount * 100) : 0;
+  const columns = activeNav === "Today" && !todayTasks.some(t => t.status === "todo")
+    ? statuses.filter(status => status !== "todo") : statuses;
 
   async function persistTask(task: Omit<Task, "id" | "createdAt"> & {files: Blob[]}, original?: Task) {
     if (mutating) return false;
@@ -721,13 +770,14 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
         category: task.category, status: task.status, due_date: task.dueDate ?? null,
         // Keep legacy timestamps untouched when editing only other task fields.
         ...(original && original.start === task.start && original.finish === task.finish ? {} : {
-          planned_start: task.start ? new Date(task.start + "T00:00:00").toISOString() : null,
-          planned_finish: task.finish ? new Date(task.finish + "T00:00:00").toISOString() : null,
+          planned_start: task.start ? task.start + "T00:00:00+08:00" : null,
+          planned_finish: task.finish ? task.finish + "T00:00:00+08:00" : null,
         }),
+        follow_up_on: task.followUp || null, waiting_for: task.waitingFor || null, follow_up_note: task.followUpNote || null,
         image_paths: [...task.images, ...uploaded],
       };
       const query = original
-        ? supabase.from("tasks").update(values).eq("id", id).eq("user_id", user.id)
+        ? supabase.from("tasks").update(values).eq("id", id).eq("user_id", user.id).is("deleted_at", null).is("archived_at", null)
         : supabase.from("tasks").insert({...values, id, user_id: user.id});
       const {data, error, status} = await query.select(TASK_COLUMNS).single();
       if (error) {
@@ -739,7 +789,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       setTasks(prev => original ? prev.map(t => t.id === id ? saved : t) : [saved,...prev]);
       const removed = original?.images.filter(path => !saved.images.includes(path)) ?? [];
       if (!await removePictures(removed)) addToast("任务已保存，旧图片未能清理", "error");
-      else if (activeNav === "Today" && !inDay(saved,today)) addToast("已保存，可在「全部任务」中查看", "success");
+      else if (activeNav === "Today" && !inToday(saved,today)) addToast("已保存，可在「全部任务」中查看", "success");
       else addToast(original ? "任务已更新" : "任务已创建", "success");
       return true;
     } catch {
@@ -748,20 +798,29 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     } finally { setMutating(false); }
   }
 
-  async function handleDelete(id: string) {
-    if (mutating) return false;
+  async function changeVisibility(ids: string[], action: "archive" | "trash" | "restore") {
+    if (mutating || !ids.length) return false;
     setMutating(true);
-    const { data, error } = await supabase.from("tasks").delete().eq("id", id).eq("user_id", user.id).select("id,image_paths").single();
-    setMutating(false);
-    if (error) {
-      addToast("删除失败，任务仍然保留", "error");
+    try {
+      const stamp = new Date().toISOString();
+      const patch = action === "archive" ? { archived_at: stamp }
+        : action === "trash" ? { deleted_at: stamp }
+        : activeNav === "Trash" ? { deleted_at: null } : { archived_at: null };
+      let query = supabase.from("tasks").update(patch).eq("user_id", user.id).in("id", ids);
+      if (action === "archive") query = query.eq("status", "done").is("deleted_at", null).is("archived_at", null);
+      const { data, error } = await query.select(TASK_COLUMNS);
+      if (error || !data?.length) throw error ?? new Error("Task changed");
+      const updated = new Map((data as TaskRow[]).map(row => [row.id, taskFromRow(row)]));
+      setTasks(prev => prev.map(task => updated.get(task.id) ?? task));
+      setEditingTask(null);
+      addToast(action === "archive" ? "已归档" : action === "trash" ? "已移入回收站" : "任务已恢复", "update");
+      return true;
+    } catch {
+      addToast("操作失败，请刷新后重试", "error");
       return false;
+    } finally {
+      setMutating(false);
     }
-    setTasks((prev) => prev.filter((t) => t.id !== id));
-    setEditingTask(null);
-    if (await removePictures(data.image_paths)) addToast("任务已删除", "delete");
-    else addToast("任务已删除，图片清理失败", "error");
-    return true;
   }
 
   async function handleStatusChange(id: string, status: Status) {
@@ -769,7 +828,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     if (!task || task.status === status || mutating) return;
     setMutating(true);
     const { data, error } = await supabase.from("tasks").update({ status })
-      .eq("id", id).eq("user_id", user.id)
+      .eq("id", id).eq("user_id", user.id).is("deleted_at", null).is("archived_at", null)
       .select(TASK_COLUMNS).single();
     setMutating(false);
     if (error) {
@@ -778,15 +837,22 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
     }
     const saved = taskFromRow(data as TaskRow);
     setTasks((prev) => prev.map((t) => (t.id === id ? saved : t)));
-    const label = statusLabels[status];
+    const label = statusLabels[saved.status];
     addToast(`已移至「${label}」`, "update");
   }
 
   const navItems: { label: NavItem; display: string; icon: React.ReactNode }[] = [
     { label: "Today", display: "今天", icon: <IconToday /> },
+    { label: "Unscheduled", display: "待安排", icon: <IconAll /> },
+    { label: "Calendar", display: "月度日历", icon: <IconToday /> },
+    { label: "Overdue", display: "已逾期", icon: <IconBell /> },
+    { label: "Waiting", display: "待确认", icon: <IconInfo /> },
+    { label: "High", display: "高优先级", icon: <IconCheckCircle /> },
     { label: "All Tasks", display: "全部任务", icon: <IconAll /> },
     { label: "Work", display: "工作", icon: <IconWork /> },
     { label: "Personal", display: "个人", icon: <IconPersonal /> },
+    { label: "Archive", display: "已归档", icon: <IconCheck /> },
+    { label: "Trash", display: "回收站", icon: <IconTrash /> },
   ];
 
   return (
@@ -809,10 +875,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
           <p className="text-[10px] font-semibold text-slate-400 tracking-widest uppercase px-2.5 mb-2">视图</p>
           {navItems.map(({ label, display, icon }) => {
             const isActive = activeNav === label;
-            const count = label === "Today" ? todayTasks.filter((t) => t.status !== "done").length
-              : label === "Work" ? tasks.filter((t) => t.category === "Work" && t.status !== "done").length
-              : label === "Personal" ? tasks.filter((t) => t.category === "Personal" && t.status !== "done").length
-              : tasks.filter((t) => t.status !== "done").length;
+            const count = views[label].length;
             return (
               <button
                 key={label}
@@ -824,7 +887,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
                 <span className={isActive ? "text-indigo-500" : "text-slate-400"}>{icon}</span>
                 {display}
                 <span className={`ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded-md ${isActive ? "bg-indigo-100 text-indigo-600" : "bg-slate-100 text-slate-400"}`}>
-                  {count}
+                  {label === "Calendar" ? "" : count}
                 </span>
               </button>
             );
@@ -846,7 +909,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
 
         <div className="p-4">
           <button
-            onClick={() => setShowCreate(true)}
+            onClick={() => setCreateDay(today)}
             disabled={loadingTasks || mutating}
             className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-[13px] font-semibold text-white transition-all hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
             style={{ background: "linear-gradient(135deg, #6366f1 0%, #818cf8 100%)", boxShadow: "0 2px 8px rgba(99,102,241,0.3)" }}
@@ -860,16 +923,12 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
       <main className="flex-1 flex flex-col overflow-hidden min-w-0">
         <header className="flex items-center justify-between px-8 py-4 flex-shrink-0">
           <div>
-            <h1 className="text-[22px] font-bold text-slate-800 tracking-tight leading-none">{now.getHours() < 12 ? "上午好" : now.getHours() < 18 ? "下午好" : "晚上好"} 👋</h1>
+            <h1 className="text-[22px] font-bold text-slate-800 tracking-tight leading-none">{activeNav === "Today" ? "今天" : navItems.find(item => item.label === activeNav)?.display}</h1>
             <p className="text-[13px] text-slate-400 mt-1 font-medium">专注当下，把今天过得充实。</p>
           </div>
           <div className="flex items-center gap-3">
-            <span className="text-[13px] font-medium text-slate-400">{now.toLocaleDateString("zh-CN", {dateStyle:"long"})}</span>
+            <span className="text-[13px] font-medium text-slate-400">{now.toLocaleDateString("zh-CN", {dateStyle:"long", timeZone:"Asia/Shanghai"})}</span>
             <div className="w-px h-4 bg-slate-200" />
-            <button className="relative w-8 h-8 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 hover:bg-white transition-all border border-transparent hover:border-slate-200">
-              <IconBell />
-              <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 bg-indigo-500 rounded-full" />
-            </button>
             <span className="hidden max-w-44 truncate text-[12px] font-medium text-slate-500 lg:block" title={user.email}>{user.email}</span>
             <button
               onClick={onSignOut}
@@ -888,7 +947,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
             </div>
           )}
           {/* Progress surface */}
-          <div className="rounded-2xl mb-6 p-5" style={{ background: "white", border: "1px solid #e8eaf0", boxShadow: "0 1px 4px rgba(0,0,0,0.04)" }}>
+          {activeNav === "Today" && <div className="rounded-2xl mb-6 p-5" style={{ background: "white", border: "1px solid #e8eaf0", boxShadow: "0 1px 4px rgba(0,0,0,0.04)" }}>
             <div className="flex items-center justify-between mb-3.5">
               <div>
                 <p className="text-[13px] font-semibold text-slate-700">今日进度</p>
@@ -915,7 +974,7 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
                 <span className="text-[12px] text-slate-500 font-medium"><span className="text-slate-700 font-semibold">{completedCount}</span> 已完成</span>
               </div>
             </div>
-          </div>
+          </div>}
 
           {/* Kanban */}
           {loadingTasks ? (
@@ -925,19 +984,55 @@ function Dashboard({ user, onSignOut }: { user: User; onSignOut: () => Promise<v
                 正在加载云端任务…
               </div>
             </div>
+          ) : activeNav === "Calendar" ? (
+            <TaskCalendar tasks={activeTasks} today={today} onEdit={setEditingTask} onCreate={setCreateDay} />
+          ) : activeNav === "Archive" || activeNav === "Trash" ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              {activeNav === "Archive" && <div className="mb-4 flex flex-wrap gap-2 text-xs">
+                <input type="search" aria-label="搜索已归档任务" placeholder="搜索任务" className="rounded-lg border border-slate-200 p-2" value={archiveSearch} onChange={e => setArchiveSearch(e.target.value)} />
+                <input type="month" aria-label="实际完成月份" className="rounded-lg border border-slate-200 p-2" value={archiveMonth} onChange={e => setArchiveMonth(e.target.value)} />
+                {archiveMonth && <button onClick={() => setArchiveMonth("")} className="text-indigo-600">清除月份</button>}
+              </div>}
+              {views[activeNav].filter(task => activeNav === "Trash" ||
+                ((!archiveMonth || task.completed?.startsWith(archiveMonth)) &&
+                 (task.title + " " + task.description).toLowerCase().includes(archiveSearch.trim().toLowerCase()))).map(task => (
+                <article key={task.id} className="flex items-start gap-4 border-b border-slate-100 py-3 last:border-0">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="break-words text-sm font-semibold text-slate-700">
+                      <button className="text-left hover:text-indigo-600" aria-expanded={historyOpen === task.id} onClick={() => setHistoryOpen(historyOpen === task.id ? null : task.id)}>{task.title}</button>
+                    </h3>
+                    {task.description && <p className="my-1 break-words text-xs text-slate-500">{task.description}</p>}
+                    <PlanSummary plan={task} />
+                    {historyOpen === task.id && <div className="my-2 space-y-2 text-xs text-slate-600">
+                      <p>{statusLabels[task.status]} · {catLabels[task.category]} · {priorityConfig[task.priority].label}优先级</p>
+                      {task.followUp && <p>跟进日期 {task.followUp}</p>}
+                      {task.waitingFor && <p>等待 {task.waitingFor}</p>}
+                      {task.followUpNote && <p>{task.followUpNote}</p>}
+                      <div className="flex flex-wrap gap-2">{task.images.map(path => <Picture key={path} source={path} />)}</div>
+                    </div>}
+                    <p className="text-xs text-slate-500">{task.deleted ? "删除于 " + workDate(task.deleted) : task.completed ? "完成于 " + task.completed : "完成日期未记录"}</p>
+                  </div>
+                  <button disabled={mutating} onClick={() => void changeVisibility([task.id], "restore")} className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700">恢复</button>
+                </article>
+              ))}
+              {!views[activeNav].length && <p className="text-sm text-slate-500">暂无任务</p>}
+            </div>
           ) : (
-            <div className="grid gap-5" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-              <KanbanColumn status="todo" tasks={todoTasks} onStatusChange={handleStatusChange} onEdit={setEditingTask} disabled={mutating} />
-              <KanbanColumn status="inprogress" tasks={inProgressTasks} onStatusChange={handleStatusChange} onEdit={setEditingTask} disabled={mutating} />
-              <KanbanColumn status="done" tasks={doneTasks} onStatusChange={handleStatusChange} onEdit={setEditingTask} disabled={mutating} />
+            <div className={"grid grid-cols-1 gap-5 lg:grid-cols-2 " + (columns.length === 3 ? "xl:grid-cols-3" : "xl:grid-cols-4")}>
+              {columns.map(status => {
+                const items = views[activeNav].filter(task => task.status === status);
+                return <KanbanColumn key={status} status={status} tasks={items} today={today}
+                  onStatusChange={handleStatusChange} onEdit={setEditingTask} disabled={mutating}
+                  onArchiveAll={() => void changeVisibility(items.map(task => task.id), "archive")} />;
+              })}
             </div>
           )}
         </div>
       </main>
 
       {/* Modals */}
-      {showCreate && <CreateTaskModal onClose={() => setShowCreate(false)} onCreate={task => persistTask(task)} />}
-      {editingTask && <EditTaskModal task={editingTask} onClose={() => setEditingTask(null)} onSave={task => persistTask(task, editingTask)} onDelete={handleDelete} />}
+      {createDay !== null && <CreateTaskModal day={createDay} onClose={() => setCreateDay(null)} onCreate={task => persistTask(task)} />}
+      {editingTask && <EditTaskModal task={editingTask} onClose={() => setEditingTask(null)} onSave={task => persistTask(task, editingTask)} onDelete={id => changeVisibility([id], "trash")} onArchive={id => changeVisibility([id], "archive")} />}
 
       {/* Toasts */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

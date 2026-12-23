@@ -120,12 +120,12 @@ export async function uploadPictures(owner: string, id: string, files: Blob[]) {
   }
 }
 
-function Picture({
+export function Picture({
   source,
   remove,
 }: {
   source: Blob | string
-  remove: () => void
+  remove?: () => void
 }) {
   const [src, setSrc] = useState("")
   const [failed, setFailed] = useState(false)
@@ -170,14 +170,14 @@ function Picture({
       ) : (
         "加载中"
       )}
-      <button
+      {remove && (<button
         type="button"
         aria-label="移除图片"
         className="absolute -right-1 -top-1 h-5 w-5 rounded-full bg-slate-700 text-sm text-white"
         onClick={remove}
       >
         ×
-      </button>
+      </button>)}
     </div>
   )
 }
